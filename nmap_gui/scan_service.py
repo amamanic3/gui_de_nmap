@@ -28,7 +28,6 @@ from sqlalchemy import select
 from config import settings
 from nmap_gui.database import prune_scan_history, session_scope
 from nmap_gui.models import HostRecord, PortRecord, ScanRecord, TraceHopRecord
-from nmap_gui.profile_store import remember_recent
 from nmap_gui.schemas import ScanRequest
 
 UpdateCallback = Callable[[int], Awaitable[None] | None]
@@ -39,9 +38,13 @@ CSV_EXPORT_COLUMNS = (
     "started_at", "finished_at", "error_message", "output", "nmap_xml",
     "node_id", "node_x", "node_y",
     "host_ip", "hostname", "host_state", "mac", "vendor", "os_name",
-    "os_accuracy", "comment",
+    "os_accuracy", "include_in_aggregate",
     "port", "protocol", "port_state", "service", "product", "version", "extra_info",
     "hop_ttl", "hop_ip", "hop_hostname", "hop_rtt",
+)
+CSV_LEGACY_COLUMNS = tuple(
+    "comment" if column == "include_in_aggregate" else column
+    for column in CSV_EXPORT_COLUMNS
 )
 
 
@@ -105,8 +108,6 @@ class ScanService:
             session.flush()
             scan_id = row.id
             prune_scan_history(session)
-        remember_recent("targets", request.target)
-        remember_recent("arguments", request.arguments)
         self.live[scan_id] = LiveScan(output=[f"Starting Nmap scan...\n{command}\n\n"])
         return scan_id
 
@@ -114,6 +115,7 @@ class ScanService:
         live = self.live[scan_id]
         live.task = asyncio.current_task()
         xml_path = ""
+        normal_output_path = ""
         try:
             executable = self.resolve_executable()
             argument_tokens = self._split(request.arguments)
@@ -123,8 +125,10 @@ class ScanService:
 
             fd, xml_path = tempfile.mkstemp(prefix="nmap-gui-", suffix=".xml")
             os.close(fd)
+            fd, normal_output_path = tempfile.mkstemp(prefix="nmap-gui-", suffix=".nmap")
+            os.close(fd)
             process = subprocess.Popen(
-                [executable, *argument_tokens, "-oN", "-", "-oX", xml_path, *target_tokens],
+                [executable, *argument_tokens, "-oN", normal_output_path, "-oX", xml_path, *target_tokens],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
             )
@@ -141,6 +145,12 @@ class ScanService:
                 await self._notify(on_update, scan_id)
 
             return_code = await asyncio.to_thread(process.wait)
+            normal_output = self._read_normal_output(normal_output_path)
+            if normal_output:
+                streamed_messages = "".join(live.output[1:])
+                live.output = [normal_output]
+                if streamed_messages.strip() and streamed_messages not in normal_output:
+                    live.output.append(streamed_messages)
             xml_text = self._read_xml(xml_path)
             if xml_text:
                 try:
@@ -191,6 +201,8 @@ class ScanService:
         finally:
             if xml_path and os.path.exists(xml_path):
                 os.unlink(xml_path)
+            if normal_output_path and os.path.exists(normal_output_path):
+                os.unlink(normal_output_path)
             live.process = None
             self.live.pop(scan_id, None)
 
@@ -239,6 +251,13 @@ class ScanService:
 
     @staticmethod
     def _read_xml(path: str) -> str:
+        try:
+            return Path(path).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return ""
+
+    @staticmethod
+    def _read_normal_output(path: str) -> str:
         try:
             return Path(path).read_text(encoding="utf-8", errors="replace")
         except OSError:
@@ -364,6 +383,7 @@ class ScanService:
             add_text(scan_node, "error_message", scan.error_message)
             add_text(scan_node, "output", scan.output)
             add_text(scan_node, "nmap_xml", scan.xml_output)
+            add_text(scan_node, "include_in_aggregate", str(bool(scan.include_in_aggregate)).lower())
 
             positions_node = ElementTree.SubElement(scan_node, "node_positions")
             try:
@@ -385,7 +405,7 @@ class ScanService:
             hosts_node = ElementTree.SubElement(scan_node, "hosts")
             for host in scan.hosts:
                 host_node = ElementTree.SubElement(hosts_node, "host")
-                for field in ("ip", "hostname", "state", "mac", "vendor", "os_name", "os_accuracy", "comment"):
+                for field in ("ip", "hostname", "state", "mac", "vendor", "os_name", "os_accuracy"):
                     add_text(host_node, field, getattr(host, field))
                 ports_node = ElementTree.SubElement(host_node, "ports")
                 for port in host.ports:
@@ -426,6 +446,7 @@ class ScanService:
                 error_message=scan.error_message,
                 output=scan.output,
                 nmap_xml=scan.xml_output,
+                include_in_aggregate=str(bool(scan.include_in_aggregate)).lower(),
             )
             try:
                 positions = json.loads(scan.node_positions or "{}")
@@ -452,7 +473,6 @@ class ScanService:
                     vendor=host.vendor,
                     os_name=host.os_name,
                     os_accuracy=host.os_accuracy,
-                    comment=host.comment,
                 )
                 for port in host.ports:
                     write(
@@ -523,6 +543,9 @@ class ScanService:
                             raise ValueError("Invalid node position in Nmap GUI XML.")
                         positions[node_id] = {"x": x, "y": y}
 
+                include_text = text(scan_node, "include_in_aggregate", "true").strip().lower()
+                if include_text not in {"true", "false", "1", "0"}:
+                    raise ValueError("Invalid include_in_aggregate value in Nmap GUI XML.")
                 row = ScanRecord(
                     target=target,
                     arguments=text(scan_node, "arguments"),
@@ -535,6 +558,7 @@ class ScanService:
                     output=text(scan_node, "output"),
                     xml_output=text(scan_node, "nmap_xml"),
                     node_positions=json.dumps(positions, separators=(",", ":")),
+                    include_in_aggregate=include_text in {"true", "1"},
                 )
                 session.add(row)
                 hosts_node = scan_node.find("hosts")
@@ -551,7 +575,6 @@ class ScanService:
                             vendor=text(host_node, "vendor"),
                             os_name=text(host_node, "os_name"),
                             os_accuracy=text(host_node, "os_accuracy"),
-                            comment=text(host_node, "comment"),
                         )
                         row.hosts.append(host)
                         ports_node = host_node.find("ports")
@@ -698,6 +721,9 @@ class ScanService:
                         raise ValueError("Invalid node position in JSON scan file.")
                     clean_positions[node_id] = {"x": float(x), "y": float(y)}
 
+                include_value = scan_data.get("include_in_aggregate", True)
+                if not isinstance(include_value, bool):
+                    raise ValueError("Invalid include_in_aggregate value in JSON scan file.")
                 row = ScanRecord(
                     target=target,
                     arguments=string_value(scan_data, "arguments"),
@@ -710,6 +736,7 @@ class ScanService:
                     output=string_value(scan_data, "output"),
                     xml_output=original_xml,
                     node_positions=json.dumps(clean_positions, separators=(",", ":")),
+                    include_in_aggregate=include_value,
                 )
                 session.add(row)
 
@@ -730,7 +757,6 @@ class ScanService:
                         vendor=string_value(host_data, "vendor"),
                         os_name=string_value(host_data, "os_name"),
                         os_accuracy=string_value(host_data, "os_accuracy"),
-                        comment=string_value(host_data, "comment"),
                     )
                     row.hosts.append(host)
                     ports = host_data.get("ports", [])
@@ -777,7 +803,7 @@ class ScanService:
     def import_csv(filename: str, csv_text: str) -> int:
         """Restore a linked-record CSV collection exported by this app."""
         reader = csv.DictReader(io.StringIO(csv_text, newline=""))
-        if tuple(reader.fieldnames or ()) != CSV_EXPORT_COLUMNS:
+        if tuple(reader.fieldnames or ()) not in {CSV_EXPORT_COLUMNS, CSV_LEGACY_COLUMNS}:
             raise ValueError("Unsupported CSV scan format or missing required columns.")
         rows = list(reader)
         if not rows:
@@ -841,8 +867,14 @@ class ScanService:
                 "output": row["output"],
                 "nmap_xml": row["nmap_xml"],
                 "node_positions": {},
+                "include_in_aggregate": True,
                 "hosts": [],
             }
+            include_text = row.get("include_in_aggregate", "").strip().lower()
+            if include_text:
+                if include_text not in {"true", "false", "1", "0"}:
+                    raise ValueError("Invalid include_in_aggregate value in CSV scan file.")
+                scans[scan_ref]["include_in_aggregate"] = include_text in {"true", "1"}
             ordered_refs.append(scan_ref)
         if not scans:
             raise ValueError("The CSV scan collection does not contain any scans.")
@@ -877,7 +909,6 @@ class ScanService:
                     "vendor": row["vendor"],
                     "os_name": row["os_name"],
                     "os_accuracy": row["os_accuracy"],
-                    "comment": row["comment"],
                     "ports": [],
                     "hops": [],
                 }
@@ -923,6 +954,7 @@ class ScanService:
                     output=scan_data["output"],
                     xml_output=scan_data["nmap_xml"],
                     node_positions=json.dumps(scan_data["node_positions"], separators=(",", ":")),
+                    include_in_aggregate=scan_data["include_in_aggregate"],
                 )
                 session.add(row)
                 for host_data in scan_data["hosts"]:
@@ -934,7 +966,6 @@ class ScanService:
                         vendor=host_data["vendor"],
                         os_name=host_data["os_name"],
                         os_accuracy=host_data["os_accuracy"],
-                        comment=host_data["comment"],
                     )
                     row.hosts.append(host)
                     for port_data in host_data["ports"]:

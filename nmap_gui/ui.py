@@ -22,9 +22,10 @@ from nmap_gui.authorized_hosts import (
     remove_authorized_host,
     update_authorized_host,
 )
+from nmap_gui.aggregate import build_accumulated_hosts
 from nmap_gui.database import session_scope
-from nmap_gui.models import HostRecord, ScanRecord
-from nmap_gui.profile_store import ProfileStore, get_recent
+from nmap_gui.models import AppSetting, HostRecord, ScanRecord
+from nmap_gui.profile_store import ProfileStore
 from nmap_gui.scan_service import ScanService
 from nmap_gui.schemas import ScanRequest
 from nmap_gui.topology import build_topology_html
@@ -35,14 +36,77 @@ profiles = ProfileStore()
 active_topology_tokens: set[str] = set()
 
 
+def _scan_topology_node_ids(scan: ScanRecord) -> set[str]:
+    """Return visible topology IDs for a scan so shared positions can sync."""
+    hosts = sorted((host for host in scan.hosts if host.state == "up"), key=lambda host: host.ip)
+
+    def normalize(value: str) -> str:
+        try:
+            return ipaddress.ip_address(value.strip()).compressed.casefold()
+        except ValueError:
+            return value.strip().casefold()
+
+    hosts_by_ip = {normalize(host.ip): host for host in hosts if host.ip}
+    node_ids = {f"host:{host.ip}" for host in hosts if host.ip}
+    anonymous_by_ancestor: dict[tuple[str, int], str] = {}
+    anonymous_by_descendant: dict[tuple[str, int], str] = {}
+    anonymous_ids: set[str] = set()
+
+    for host in hosts:
+        hops_by_ttl = {}
+        for hop in sorted(host.hops, key=lambda item: item.ttl):
+            if hop.ttl >= 1:
+                hops_by_ttl.setdefault(hop.ttl, hop)
+        if not hops_by_ttl:
+            continue
+
+        previous_known_ip = "127.0.0.1"
+        previous_known_ttl = 0
+        for ttl in range(1, max(hops_by_ttl) + 1):
+            hop = hops_by_ttl.get(ttl)
+            hop_ip = hop.ip.strip() if hop is not None and hop.ip else ""
+            if hop_ip:
+                normalized_ip = normalize(hop_ip)
+                known_host = hosts_by_ip.get(normalized_ip)
+                node_ids.add(f"host:{known_host.ip}" if known_host else f"hop:{normalized_ip}")
+                previous_known_ip = normalized_ip
+                previous_known_ttl = ttl
+                continue
+
+            ancestor_key = (previous_known_ip, ttl - previous_known_ttl)
+            following = next(
+                (
+                    (future_ttl, future_hop)
+                    for future_ttl, future_hop in sorted(hops_by_ttl.items())
+                    if future_ttl > ttl and future_hop.ip
+                ),
+                None,
+            )
+            descendant_key = (
+                (normalize(following[1].ip), following[0] - ttl)
+                if following is not None else None
+            )
+            node_id = anonymous_by_ancestor.get(ancestor_key)
+            if node_id is None and descendant_key is not None:
+                node_id = anonymous_by_descendant.get(descendant_key)
+            if node_id is None:
+                node_id = f"anonymous-hop:{len(anonymous_ids) + 1}"
+                anonymous_ids.add(node_id)
+                anonymous_by_ancestor[ancestor_key] = node_id
+                if descendant_key is not None:
+                    anonymous_by_descendant[descendant_key] = node_id
+            node_ids.add(node_id)
+
+    return node_ids
+
+
 async def receive_topology_positions(request: Request) -> dict[str, bool]:
     payload = await request.json()
     token = payload.get("token") if isinstance(payload, dict) else None
     if not isinstance(token, str) or token not in active_topology_tokens:
         raise HTTPException(status_code=403, detail="Unknown topology session")
-    try:
-        scan_id = int(payload["scanId"])
-    except (KeyError, TypeError, ValueError):
+    scan_id = payload.get("scanId") if isinstance(payload, dict) else None
+    if not (scan_id == "aggregate" or (isinstance(scan_id, int) and not isinstance(scan_id, bool))):
         raise HTTPException(status_code=400, detail="Invalid scan ID") from None
     raw_positions = payload.get("positions")
     if not isinstance(raw_positions, dict) or len(raw_positions) > 5000:
@@ -63,9 +127,46 @@ async def receive_topology_positions(request: Request) -> dict[str, bool]:
             positions[node_id] = {"x": float(x), "y": float(y)}
     if positions:
         with session_scope() as session:
-            scan = session.get(ScanRecord, scan_id)
-            if scan is not None:
-                scan.node_positions = json.dumps(positions, separators=(",", ":"))
+            if scan_id == "aggregate":
+                setting = session.get(AppSetting, "aggregate_node_positions")
+                if setting is None:
+                    setting = AppSetting(key="aggregate_node_positions", value="{}")
+                    session.add(setting)
+                    saved_aggregate_positions = {}
+                else:
+                    try:
+                        saved_aggregate_positions = json.loads(setting.value or "{}")
+                    except (TypeError, json.JSONDecodeError):
+                        saved_aggregate_positions = {}
+                    if not isinstance(saved_aggregate_positions, dict):
+                        saved_aggregate_positions = {}
+                saved_aggregate_positions.update(positions)
+                setting.value = json.dumps(saved_aggregate_positions, separators=(",", ":"))
+                scans = session.scalars(
+                    select(ScanRecord).options(
+                        selectinload(ScanRecord.hosts).selectinload(HostRecord.hops)
+                    )
+                ).all()
+                for scan in scans:
+                    shared_positions = {
+                        node_id: coordinates
+                        for node_id, coordinates in positions.items()
+                        if node_id in _scan_topology_node_ids(scan)
+                    }
+                    if not shared_positions:
+                        continue
+                    try:
+                        saved_positions = json.loads(scan.node_positions or "{}")
+                    except (TypeError, json.JSONDecodeError):
+                        saved_positions = {}
+                    if not isinstance(saved_positions, dict):
+                        saved_positions = {}
+                    saved_positions.update(shared_positions)
+                    scan.node_positions = json.dumps(saved_positions, separators=(",", ":"))
+            else:
+                scan = session.get(ScanRecord, scan_id)
+                if scan is not None:
+                    scan.node_positions = json.dumps(positions, separators=(",", ":"))
     return {"ok": True}
 
 
@@ -144,7 +245,7 @@ def build_ui() -> None:
               }
             } else if (data.type === 'nmap-gui-topology-positions') {
               try { localStorage.setItem(topologyPositionKey(data.scanId), JSON.stringify(data.positions)); } catch (_) {}
-              if (data.reason === 'stabilized') {
+              if (data.reason === 'stabilized' || data.reason === 'dragEnd') {
                 window.nmapGuiFlushTopologyPositions(data.scanId, data.token, data.persistReason || 'stabilized');
               }
             }
@@ -226,7 +327,7 @@ def build_ui() -> None:
               try {
                 const raw = localStorage.getItem(topologyPositionKey(scanId));
                 if (!raw) continue;
-                const payload = JSON.stringify({ token, scanId: Number(scanId), reason: 'disconnect', positions: JSON.parse(raw) });
+                const payload = JSON.stringify({ token, scanId: scanId === 'aggregate' ? 'aggregate' : Number(scanId), reason: 'disconnect', positions: JSON.parse(raw) });
                 navigator.sendBeacon('/api/topology-positions', new Blob([payload], { type: 'application/json' }));
               } catch (_) {}
             }
@@ -269,13 +370,13 @@ def build_ui() -> None:
 
         context.client.on_delete(delete_client_topology_state)
 
-        async def flush_topology_positions(scan_id: int, reason: str) -> bool:
+        async def flush_topology_positions(scan_id: int | str, reason: str) -> bool:
             if not context.client.has_socket_connection:
                 return False
             try:
                 result = await ui.run_javascript(
                     "window.nmapGuiFlushTopologyPositions("
-                    + f"{scan_id}, {json.dumps(topology_token)}, {json.dumps(reason)})",
+                    + f"{json.dumps(scan_id)}, {json.dumps(topology_token)}, {json.dumps(reason)})",
                     timeout=5.0,
                 )
                 return bool(result)
@@ -285,11 +386,12 @@ def build_ui() -> None:
         scan_select: ui.select | None = None
         output_view: ui.textarea | None = None
         output_scan_id: int | None = None
-        scan_history_signature: tuple[tuple[int, str], ...] | None = None
+        scan_visibility_buttons: dict[int, ui.button] = {}
+        scan_history_signature: tuple[tuple[int, str, bool], ...] | None = None
         scan_details_signature: tuple | None = None
         white_list_signature: tuple[str, ...] | None = None
         topology_render_key: tuple | None = None
-        topology_save_after_stabilize: tuple[int, str] | None = None
+        topology_save_after_stabilize: tuple[str, str] | None = None
 
         def get_scan(scan_id: int | None) -> ScanRecord | None:
             if scan_id is None:
@@ -333,22 +435,6 @@ def build_ui() -> None:
             profile_map = {name: profile.arguments for name, profile in profiles.all().items()}
             return json.dumps(profile_map, ensure_ascii=True).replace("<", "\\u003c")
 
-        def recent_values(key: str) -> list[str]:
-            values: list[str] = []
-            for value in get_recent(key):
-                if value not in values:
-                    values.append(value)
-                if len(values) >= settings.recent_items_limit:
-                    break
-            return values
-
-        def sync_browser_history() -> None:
-            targets = json.dumps(recent_values("targets"), ensure_ascii=True)
-            arguments = json.dumps(recent_values("arguments"), ensure_ascii=True)
-            ui.run_javascript(
-                f"window.nmapGuiUpdateHistory({targets}, {arguments});"
-            )
-
         def sync_browser_profiles(selected_name: str, selected_arguments: str) -> None:
             ui.run_javascript(
                 "window.nmapGuiUpdateProfiles("
@@ -374,14 +460,13 @@ def build_ui() -> None:
                     else:
                         cancel_button.disable()
                 if row.status != "running":
-                    await flush_topology_positions(_scan_id, "finished")
+                    await flush_topology_positions("aggregate", "finished")
                     was_unrendered_or_running = (
                         topology_render_key is None
-                        or topology_render_key[0] != _scan_id
-                        or topology_render_key[1] == "running"
+                        or topology_render_key[0] == "empty"
                     )
                     if state["scan_id"] == _scan_id and was_unrendered_or_running:
-                        topology_save_after_stabilize = (_scan_id, "finished")
+                        topology_save_after_stabilize = ("aggregate", "finished")
                     refresh_results()
 
         async def start_scan(event: events.GenericEventArguments) -> None:
@@ -433,9 +518,8 @@ def build_ui() -> None:
                 return
             previous_scan_id = state["scan_id"]
             if isinstance(previous_scan_id, int):
-                await flush_topology_positions(previous_scan_id, "selection")
+                await flush_topology_positions("aggregate", "selection")
             state["scan_id"] = scan_id
-            sync_browser_history()
             result_tabs.value = "Nmap output"
             result_tabs.update()
             result_panels.value = "Nmap output"
@@ -451,28 +535,62 @@ def build_ui() -> None:
                 await service.cancel(scan_id, notify_refresh)
                 ui.notify("Cancellation requested.", type="warning")
 
-        async def select_scan(scan_id: int) -> None:
+        async def select_scan(scan_id: int, *, switch_to_output: bool = False) -> None:
             nonlocal topology_save_after_stabilize
             previous_scan_id = state["scan_id"]
             if isinstance(previous_scan_id, int):
-                await flush_topology_positions(previous_scan_id, "selection")
+                await flush_topology_positions("aggregate", "selection")
             state["scan_id"] = scan_id
             if previous_scan_id != scan_id:
-                topology_save_after_stabilize = (scan_id, "selection")
+                topology_save_after_stabilize = ("aggregate", "selection")
             if scan_select is not None:
                 scan_select.value = scan_id
                 scan_select.update()
+            if switch_to_output:
+                result_tabs.value = "Nmap output"
+                result_tabs.update()
+                result_panels.value = "Nmap output"
+                result_panels.update()
+                result_panels.set_visibility(True)
+                ui.run_javascript("window.nmapGuiSetTopologyTab(false)")
             refresh_results()
             render_scan_output(scan_id, force=True)
+
+        async def toggle_scan_in_aggregate(scan_id: int) -> None:
+            nonlocal topology_render_key, scan_history_signature
+            await flush_topology_positions("aggregate", "selection")
+            with session_scope() as session:
+                scan = session.get(ScanRecord, scan_id)
+                if scan is None:
+                    ui.notify("Scan no longer exists.", type="warning")
+                    return
+                scan.include_in_aggregate = not scan.include_in_aggregate
+                included = scan.include_in_aggregate
+            visibility_button = scan_visibility_buttons.get(scan_id)
+            current_scans = all_scans()
+            if visibility_button is not None:
+                visibility_button.props(f"icon={'visibility' if included else 'visibility_off'}")
+                visibility_button.update()
+                scan_history_signature = tuple(
+                    (row.id, row.status, bool(row.include_in_aggregate)) for row in current_scans
+                )
+            topology_render_key = None
+            refresh_results()
+            ui.notify(
+                "Scan added to accumulated results." if included
+                else "Scan removed from accumulated results.",
+                type="positive" if included else "info",
+            )
 
         def refresh_scan_history(scans: list[ScanRecord] | None = None) -> None:
             nonlocal scan_history_signature
             scans = scans if scans is not None else all_scans()
-            signature = tuple((row.id, row.status) for row in scans)
+            signature = tuple((row.id, row.status, bool(row.include_in_aggregate)) for row in scans)
             if signature == scan_history_signature:
                 return
             scan_history_signature = signature
             scan_list_panel.clear()
+            scan_visibility_buttons.clear()
             with scan_list_panel:
                 ui.label(f"Last {settings.scan_history_limit} scans").classes("text-h6 q-mb-sm")
                 with ui.row().classes("w-full justify-end q-mb-sm"):
@@ -490,7 +608,17 @@ def build_ui() -> None:
                             ui.label(f"{row.profile_name} · {row.command}").classes("text-weight-medium")
                             ui.label(f"{row.started_at:%Y-%m-%d %H:%M:%S} · {row.status}").classes("text-caption text-grey-7")
                         with ui.row().classes("items-center"):
-                            ui.button("View", on_click=lambda scan_id=row.id: select_scan(scan_id)).props("flat dense")
+                            visibility_button = ui.button(
+                                icon="visibility" if row.include_in_aggregate else "visibility_off",
+                                on_click=lambda scan_id=row.id: toggle_scan_in_aggregate(scan_id),
+                            ).props("flat dense round").tooltip(
+                                "Toggle whether this scan contributes to accumulated results"
+                            )
+                            scan_visibility_buttons[row.id] = visibility_button
+                            ui.button(
+                                "View",
+                                on_click=lambda scan_id=row.id: select_scan(scan_id, switch_to_output=True),
+                            ).props("flat dense")
                             with ui.button("Save").props("flat dense"):
                                 with ui.menu():
                                     ui.menu_item("XML", lambda scan_id=row.id: save_scan(scan_id))
@@ -572,6 +700,13 @@ def build_ui() -> None:
                 state["scan_id"] = scans[0].id
                 scan_id = scans[0].id
             current = get_scan(scan_id if isinstance(scan_id, int) else None)
+            aggregate_scans = [
+                loaded
+                for row in scans
+                if row.include_in_aggregate
+                if (loaded := get_scan(row.id)) is not None
+            ]
+            aggregate_hosts = build_accumulated_hosts(aggregate_scans)
 
             scan_options = {row.id: f"{row.command}  [{row.status}]" for row in scans}
             if scan_select is not None:
@@ -603,11 +738,11 @@ def build_ui() -> None:
             else:
                 cancel_button.disable()
 
-            hosts = current.hosts
+            hosts = aggregate_hosts
             authorized_hosts = get_authorized_hosts()
             with port_panel:
                 if not hosts:
-                    ui.label("No hosts available in this scan.").classes("text-grey-6 q-pa-md")
+                    ui.label("No hosts available in the accumulated results.").classes("text-grey-6 q-pa-md")
                 for host in hosts:
                     with ui.card().classes("w-full q-mb-md"):
                         with ui.element("div").classes("host-ports-layout w-full"):
@@ -631,16 +766,11 @@ def build_ui() -> None:
                                     ("MAC address", host.mac),
                                     ("Vendor", host.vendor),
                                     ("OS guess", host.os_name),
-                                    ("OS accuracy", host.os_accuracy),
+                                    ("OS accuracy", f"{host.os_accuracy}%" if host.os_accuracy else ""),
                                 ):
                                     with ui.row().classes("items-start gap-2"):
                                         ui.label(f"{label}:").classes("text-weight-medium")
                                         ui.label(value or "—").classes("min-w-0 break-all")
-                                ui.textarea(
-                                    "Host comment",
-                                    value=host.comment,
-                                    on_change=lambda event, host_id=host.id: save_host_comment(host_id, event.value),
-                                ).classes("w-full q-mt-md")
                             with ui.column().classes("w-full min-w-0"):
                                 if not host.ports:
                                     ui.label("No port records for this host.").classes("text-grey-6 q-pa-sm")
@@ -665,8 +795,8 @@ def build_ui() -> None:
                                     ).props("dense flat bordered").classes("w-full")
 
             topology_key = (
-                current.id,
-                current.status,
+                "aggregate",
+                tuple((scan.id, scan.status, scan.started_at) for scan in aggregate_scans),
                 bool(dark_mode.value),
                 tuple(format_authorized_host(identity) for identity in authorized_hosts),
                 tuple(
@@ -675,6 +805,8 @@ def build_ui() -> None:
                         host.hostname,
                         host.state,
                         host.mac,
+                        host.os_name,
+                        host.os_accuracy,
                         tuple((hop.ttl, hop.ip, hop.hostname, hop.rtt) for hop in sorted(host.hops, key=lambda hop: hop.ttl)),
                     )
                     for host in hosts
@@ -690,7 +822,10 @@ def build_ui() -> None:
                         ).classes("text-grey-7 q-pa-md")
                     else:
                         try:
-                            node_positions = json.loads(current.node_positions or "{}")
+                            with session_scope() as session:
+                                position_setting = session.get(AppSetting, "aggregate_node_positions")
+                                raw_positions = position_setting.value if position_setting else "{}"
+                            node_positions = json.loads(raw_positions or "{}")
                             if not isinstance(node_positions, dict):
                                 node_positions = {}
                         except (TypeError, json.JSONDecodeError):
@@ -701,16 +836,16 @@ def build_ui() -> None:
                             dark=bool(dark_mode.value),
                             authorized_hosts=authorized_hosts,
                             node_positions=node_positions,
-                            scan_id=current.id,
+                            scan_id="aggregate",
                             persist_reason=(
                                 topology_save_after_stabilize[1]
                                 if topology_save_after_stabilize
-                                and topology_save_after_stabilize[0] == current.id
+                                and topology_save_after_stabilize[0] == "aggregate"
                                 else None
                             ),
                             client_token=topology_token,
                         )
-                        if topology_save_after_stabilize and topology_save_after_stabilize[0] == current.id:
+                        if topology_save_after_stabilize and topology_save_after_stabilize[0] == "aggregate":
                             topology_save_after_stabilize = None
                         encoded_graph = html.escape(graph_html, quote=True)
                         ui.html(
@@ -726,9 +861,9 @@ def build_ui() -> None:
                 scan_id = service.import_scan(event.file.name, content)
                 previous_scan_id = state["scan_id"]
                 if isinstance(previous_scan_id, int):
-                    await flush_topology_positions(previous_scan_id, "selection")
+                    await flush_topology_positions("aggregate", "selection")
                 state["scan_id"] = scan_id
-                topology_save_after_stabilize = (scan_id, "selection")
+                topology_save_after_stabilize = ("aggregate", "selection")
                 upload_dialog.close()
                 refresh_results()
                 ui.notify("Scan data imported.", type="positive")
@@ -761,6 +896,7 @@ def build_ui() -> None:
                 "finished_at": row.finished_at.isoformat() if row.finished_at else None,
                 "error_message": row.error_message,
                 "node_positions": json.loads(row.node_positions or "{}"),
+                "include_in_aggregate": bool(row.include_in_aggregate),
                 "output": row.output,
                 "nmap_xml": row.xml_output,
                 "hosts": [
@@ -772,7 +908,6 @@ def build_ui() -> None:
                         "vendor": host.vendor,
                         "os_name": host.os_name,
                         "os_accuracy": host.os_accuracy,
-                        "comment": host.comment,
                         "ports": [
                             {
                                 "port": port.port,
@@ -855,20 +990,15 @@ def build_ui() -> None:
             xml_text = ScanService.export_scans_xml(scans)
             ui.download(xml_text.encode("utf-8"), "nmap-scans.xml")
 
-        def delete_scan(scan_id: int) -> None:
+        async def delete_scan(scan_id: int) -> None:
             if scan_id in service.live:
                 ui.notify("Cancel the running scan before deleting it.", type="warning")
                 return
+            await flush_topology_positions("aggregate", "selection")
             service.delete_scan(scan_id)
             if state["scan_id"] == scan_id:
                 state["scan_id"] = None
             refresh_results()
-
-        def save_host_comment(host_id: int, comment: str) -> None:
-            with session_scope() as session:
-                host = session.get(HostRecord, host_id)
-                if host is not None:
-                    host.comment = comment
 
         def profile_dialog(
             profile_name: str | None = None,
@@ -1061,11 +1191,15 @@ def build_ui() -> None:
                 ui.notify("White list record no longer exists.", type="warning")
 
         def manage_scan_hosts_white_list_dialog() -> None:
-            scan_id = state["scan_id"]
-            current = get_scan(scan_id if isinstance(scan_id, int) else None)
-            hosts = current.hosts if current else []
+            scans = all_scans()
+            included_scans = [
+                loaded
+                for row in scans if row.include_in_aggregate
+                if (loaded := get_scan(row.id)) is not None
+            ]
+            hosts = build_accumulated_hosts(included_scans)
             if not hosts:
-                ui.notify("The current scan has no discovered hosts.", type="warning")
+                ui.notify("There are no discovered hosts in the accumulated results.", type="warning")
                 return
 
             authorized_hosts = get_authorized_hosts()
@@ -1113,14 +1247,6 @@ def build_ui() -> None:
         initial_profile = "Regular scan" if "Regular scan" in profile_names else "Custom"
         initial_profile_data = profiles.all().get(initial_profile)
         initial_arguments = initial_profile_data.arguments if initial_profile_data else ""
-        target_options = "".join(
-            f'<option value="{html.escape(value, quote=True)}"></option>'
-            for value in recent_values("targets")
-        )
-        argument_options = "".join(
-            f'<option value="{html.escape(value, quote=True)}"></option>'
-            for value in recent_values("arguments")
-        )
         profile_options = "".join(
             f'<option value="{html.escape(name, quote=True)}"'
             f'{" selected" if name == initial_profile else ""}>'
@@ -1138,13 +1264,11 @@ def build_ui() -> None:
                 <div class="nmap-scan-controls">
                   <label class="nmap-scan-field nmap-target-field">
                     <span>Target</span>
-                    <input id="nmap-target" name="target" type="text" list="nmap-target-history" autocomplete="off">
-                    <datalist id="nmap-target-history">{target_options}</datalist>
+                    <input id="nmap-target" name="target" type="text" autocomplete="off">
                   </label>
                   <label class="nmap-scan-field nmap-argument-field">
                     <span>Argument</span>
-                    <input id="nmap-arguments" name="arguments" type="text" list="nmap-argument-history" autocomplete="off" value="{html.escape(initial_arguments, quote=True)}">
-                    <datalist id="nmap-argument-history">{argument_options}</datalist>
+                    <input id="nmap-arguments" name="arguments" type="text" autocomplete="off" value="{html.escape(initial_arguments, quote=True)}">
                   </label>
                   <label class="nmap-scan-field nmap-profile-field">
                     <span>Profile</span>
@@ -1193,6 +1317,15 @@ def build_ui() -> None:
           .nmap-command-field {{ grid-column: auto; }}
           .nmap-command-field input {{ font-family: Consolas, 'Courier New', monospace; }}
           .nmap-scan-panel {{ position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%); z-index: 1500; width: 25vw; min-width: 300px; max-width: calc(100vw - 32px); max-height: calc(100vh - 32px); overflow: auto; box-shadow: 0 8px 28px rgba(0, 0, 0, 0.22); }}
+          body.body--dark .nmap-scan-panel {{ background: #1f2937 !important; color: #e5e7eb; border: 1px solid #374151; }}
+          body.body--dark .nmap-scan-field {{ color: #d1d5db; }}
+          body.body--dark .nmap-scan-field input,
+          body.body--dark .nmap-scan-field select {{ background: #111827; color: #f9fafb; border-color: #4b5563; color-scheme: dark; }}
+          body.body--dark .nmap-scan-field input[readonly] {{ background: #0b1220; color: #cbd5e1; }}
+          body.body--dark .nmap-scan-field input:focus,
+          body.body--dark .nmap-scan-field select:focus {{ outline: 2px solid #60a5fa; outline-offset: 1px; border-color: #60a5fa; }}
+          body.body--dark .nmap-scan-field option {{ background: #111827; color: #f9fafb; }}
+          body.body--dark .nmap-scan-panel .q-btn {{ color: #e5e7eb; }}
           @media (max-width: 800px) {{ .nmap-scan-panel {{ width: calc(100vw - 32px); min-width: 0; }} }}
         </style>
         <script>
@@ -1249,12 +1382,6 @@ def build_ui() -> None:
             state.profile = name;
             document.getElementById('nmap-profile').value = name;
             window.nmapGuiRender();
-          }};
-          window.nmapGuiUpdateHistory = (targets, arguments_) => {{
-            for (const [id, values] of [['nmap-target-history', targets], ['nmap-argument-history', arguments_]]) {{
-              const list = document.getElementById(id);
-              list.replaceChildren(...values.map(value => new Option(value, value)));
-            }}
           }};
           window.nmapGuiUpdateProfiles = (profiles, selectedName, selectedArguments) => {{
             window.nmapGuiState.profiles = profiles;
@@ -1335,6 +1462,8 @@ def build_ui() -> None:
                     result_panels.set_visibility(not is_topology)
                     if event.value == "Scans":
                         refresh_scan_history()
+                    elif event.value == "Nmap output" and isinstance(state["scan_id"], int):
+                        render_scan_output(state["scan_id"], force=True)
                     elif is_topology:
                         refresh_results()
 

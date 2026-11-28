@@ -10,7 +10,7 @@ DATA_DIR = ROOT_DIR / "data"
 
 
 class Settings(BaseModel):
-    server_host: str = "192.168.0.14"
+    server_host: str = "localhost"
     server_port: int = Field(default=8080, ge=1, le=65535)
     nmap_executable: str = "nmap"
     database_url: str = f"sqlite:///{(DATA_DIR / 'nmap_gui.sqlite3').as_posix()}"

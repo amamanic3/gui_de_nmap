@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import json
-
-from config import settings
 from nmap_gui.database import session_scope
 from nmap_gui.models import AppSetting, ScanProfile
 from nmap_gui.schemas import ProfileData
@@ -84,37 +81,3 @@ class ProfileStore:
             if " ".join(profile.arguments.split()) == normalized:
                 return name
         return "Custom"
-
-
-def get_recent(key: str) -> list[str]:
-    with session_scope() as session:
-        setting = session.get(AppSetting, key)
-        if setting is None:
-            return []
-        try:
-            values = json.loads(setting.value)
-        except json.JSONDecodeError:
-            return []
-        return [item for item in values if isinstance(item, str)] if isinstance(values, list) else []
-
-
-def remember_recent(key: str, value: str, limit: int | None = None) -> list[str]:
-    clean_value = value.strip()
-    if not clean_value:
-        return get_recent(key)
-    with session_scope() as session:
-        setting = session.get(AppSetting, key)
-        try:
-            values = json.loads(setting.value) if setting else []
-        except json.JSONDecodeError:
-            values = []
-        if not isinstance(values, list):
-            values = []
-        values = [item for item in values if isinstance(item, str) and item != clean_value]
-        values.insert(0, clean_value)
-        values = values[: limit or settings.recent_items_limit]
-        if setting is None:
-            setting = AppSetting(key=key, value="[]")
-            session.add(setting)
-        setting.value = json.dumps(values, ensure_ascii=False)
-        return values

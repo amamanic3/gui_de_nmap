@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -27,6 +27,7 @@ class ScanRecord(Base):
     error_message: Mapped[str] = mapped_column(Text, default="", nullable=False)
     xml_output: Mapped[str] = mapped_column(Text, default="", nullable=False)
     node_positions: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
+    include_in_aggregate: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     hosts: Mapped[list["HostRecord"]] = relationship(
         back_populates="scan", cascade="all, delete-orphan", order_by="HostRecord.ip"
     )
@@ -45,8 +46,6 @@ class HostRecord(Base):
     vendor: Mapped[str] = mapped_column(String(255), default="", nullable=False)
     os_name: Mapped[str] = mapped_column(String(512), default="", nullable=False)
     os_accuracy: Mapped[str] = mapped_column(String(16), default="", nullable=False)
-    comment: Mapped[str] = mapped_column(Text, default="", nullable=False)
-
     scan: Mapped[ScanRecord] = relationship(back_populates="hosts")
     ports: Mapped[list["PortRecord"]] = relationship(
         back_populates="host", cascade="all, delete-orphan", order_by="PortRecord.port"

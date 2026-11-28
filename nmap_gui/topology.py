@@ -2,13 +2,66 @@
 
 from __future__ import annotations
 
+import base64
 import ipaddress
-import math
 import json
+import math
+from functools import lru_cache
+from pathlib import Path
 
 from pyvis.network import Network
 
 from nmap_gui.models import HostRecord
+
+
+ZENMAP_PIXMAPS = (
+    Path(__file__).resolve().parent.parent
+    / "nmap-7.992"
+    / "zenmap"
+    / "zenmapCore"
+    / "data"
+    / "pixmaps"
+)
+LOCAL_LOGOS = Path(__file__).with_name("logos")
+
+
+@lru_cache(maxsize=None)
+def _os_logo_data_uri(filename: str) -> str:
+    is_svg = filename.casefold().endswith(".svg")
+    asset_directory = LOCAL_LOGOS if is_svg else ZENMAP_PIXMAPS
+    try:
+        encoded = base64.b64encode((asset_directory / filename).read_bytes()).decode("ascii")
+    except OSError:
+        return ""
+    media_type = "image/svg+xml" if is_svg else "image/png"
+    return f"data:{media_type};base64,{encoded}"
+
+
+def _os_logo_filename(os_name: str) -> str:
+    name = os_name.casefold()
+    if "windows" in name or "microsoft" in name:
+        return "windows.svg"
+    if "android" in name:
+        return "android.svg"
+    if any(token in name for token in ("macos", "mac os", "os x", "darwin", "iphone os", "apple ios")):
+        return "apple.svg"
+    if name.startswith("ios "):
+        return "apple.svg"
+    if "ubuntu" in name:
+        return "ubuntu.svg"
+    if any(token in name for token in ("red hat", "redhat", "rhel", "fedora")):
+        return "redhat_32.png"
+    if "freebsd" in name:
+        return "freebsd_32.png"
+    if "openbsd" in name:
+        return "openbsd_32.png"
+    if "solaris" in name or "sunos" in name:
+        return "solaris_32.png"
+    if "irix" in name:
+        return "irix_32.png"
+    if "linux" in name or "chrome os" in name or "chromium os" in name:
+        return "linux.svg"
+    return ""
 
 
 def build_topology_html(
@@ -16,7 +69,7 @@ def build_topology_html(
     dark: bool = False,
     authorized_hosts: list[dict[str, str]] | None = None,
     node_positions: dict[str, dict[str, float]] | None = None,
-    scan_id: int | None = None,
+    scan_id: int | str | None = None,
     persist_reason: str | None = None,
     client_token: str = "",
 ) -> str:
@@ -41,7 +94,7 @@ def build_topology_html(
 
     added_nodes: dict[str, dict] = {}
     added_edges: dict[tuple[str, str], dict] = {}
-    stored_position_nodes: set[str] = set()
+    os_logo_data: dict[str, str] = {}
     authorized_hosts = authorized_hosts or []
     node_positions = node_positions or {}
     hosts = [host for host in hosts if host.state == "up"]
@@ -97,8 +150,8 @@ def build_topology_html(
             "color": node_color,
             "shape": shape,
             "size": size,
-            "borderWidth": 6 if authorized else 1,
-            "borderWidthSelected": 8 if authorized else 2,
+            "borderWidth": 2 if authorized else 1,
+            "borderWidthSelected": 3 if authorized else 2,
         }
 
     def add_host_node(host: HostRecord) -> str:
@@ -106,9 +159,16 @@ def build_topology_html(
         open_ports = sum(1 for port in host.ports if port.state == "open")
         score = 0 if open_ports < 3 else 1 if open_ports < 7 else 2
         color = ("#22c55e", "#eab308", "#ef4444")[score]
+        os_details = f"OS guess: {host.os_name}"
+        if host.os_accuracy:
+            os_details += f" ({host.os_accuracy}% match)"
         title = "\n".join(
-            part for part in (host.ip, host.hostname, host.state, f"{open_ports} open port(s)") if part
+            part for part in (host.ip, host.hostname, host.state, f"{open_ports} open port(s)", os_details if host.os_name else "") if part
         )
+        logo_filename = _os_logo_filename(host.os_name)
+        if logo_filename:
+            if _os_logo_data_uri(logo_filename):
+                os_logo_data[node_id] = logo_filename
         add_node(
             node_id,
             host_label(host),
@@ -145,11 +205,26 @@ def build_topology_html(
         add_node(node_id, "*", "No response at this traceroute hop", "#cbd5e1", size=13)
         return node_id
 
-    def add_edge(source: str, target: str, rtt: str = "") -> None:
+    def add_edge(source: str, target: str, rtt: str = "", *, no_traceroute: bool = False) -> None:
         if source == target:
             return
         key = tuple(sorted((source, target)))
-        edge = added_edges.setdefault(key, {"from": source, "to": target, "rtts": []})
+        edge = added_edges.setdefault(
+            key,
+            {
+                "from": source,
+                "to": target,
+                "rtts": [],
+                "dashes": no_traceroute,
+            },
+        )
+        if no_traceroute and edge["dashes"]:
+            edge["color"] = "#334155" if not dark else "#9ca3af"
+        # If the same connection is also supported by traceroute data, show
+        # it as a measured route rather than as the no-traceroute fallback.
+        if not no_traceroute:
+            edge["dashes"] = False
+            edge.pop("color", None)
         if rtt and rtt != "--":
             try:
                 edge["rtts"].append(float(rtt))
@@ -212,7 +287,7 @@ def build_topology_html(
     for host in hosts:
         host_node = add_host_node(host)
         if not any(edge["from"] == host_node or edge["to"] == host_node for edge in added_edges.values()):
-            add_edge(root_id, host_node)
+            add_edge(root_id, host_node, no_traceroute=True)
 
     adjacency = {node_id: [] for node_id in added_nodes}
     for edge in added_edges.values():
@@ -261,8 +336,6 @@ def build_topology_html(
             and math.isfinite(saved["y"])
         ):
             node["x"], node["y"] = float(saved["x"]), float(saved["y"])
-            if node_id != root_id:
-                stored_position_nodes.add(node_id)
         else:
             node.update(radial_positions.get(node_id, {"x": 0.0, "y": 0.0}))
         node_options = {key: value for key, value in node.items() if key != "id"}
@@ -276,17 +349,49 @@ def build_topology_html(
         network.add_edge(edge["from"], edge["to"], **edge_options)
 
     graph_html = network.generate_html(notebook=False)
+    embedded_os_logos = {
+        filename: _os_logo_data_uri(filename)
+        for filename in set(os_logo_data.values())
+    }
     report_script = f"""
+const topologyScanId = {json.dumps(scan_id)};
 const reportTopologyPositions = (reason) => window.parent.postMessage({{
     type: 'nmap-gui-topology-positions',
     token: {json.dumps(client_token)},
-    scanId: {scan_id if scan_id is not None else 'null'},
+    scanId: topologyScanId,
     persistReason: {json.dumps(persist_reason)},
     reason,
     positions: network.getPositions()
 }}, '*');
 let selectedHostNodeId = null;
 let topologyVisible = false;
+const osLogoImages = new Map();
+const osLogoSources = {json.dumps(embedded_os_logos)};
+for (const [nodeId, filename] of Object.entries({json.dumps(os_logo_data)})) {{
+    const image = new Image();
+    image.onload = () => network.redraw();
+    image.src = osLogoSources[filename];
+    osLogoImages.set(nodeId, image);
+}}
+network.on('afterDrawing', (ctx) => {{
+    if (!topologyVisible || osLogoImages.size === 0) return;
+    const positions = network.getPositions([...osLogoImages.keys()]);
+    for (const [nodeId, image] of osLogoImages) {{
+        const position = positions[nodeId];
+        const node = network.body.nodes[nodeId];
+        if (!position || !node || node.options.hidden || !image.complete || !image.naturalWidth) continue;
+        const iconSize = (Number(node.options.size) || 16) * 1.3;
+        ctx.save();
+        ctx.drawImage(
+            image,
+            position.x - iconSize / 2,
+            position.y - iconSize / 2,
+            iconSize,
+            iconSize,
+        );
+        ctx.restore();
+    }}
+}});
 network.on('beforeDrawing', (ctx) => {{
     if (!topologyVisible || !selectedHostNodeId) return;
     const position = network.getPositions([selectedHostNodeId])[selectedHostNodeId];
@@ -332,7 +437,7 @@ network.on('doubleClick', (params) => {{
         type: 'nmap-gui-topology-host-selected',
         hostIp: nodeId.slice(5),
         token: {json.dumps(client_token)},
-        scanId: {scan_id if scan_id is not None else 'null'},
+        scanId: topologyScanId,
     }}, '*');
 }});
 network.stopSimulation();
@@ -349,7 +454,7 @@ window.addEventListener('message', (event) => {{
         return;
     }}
     if (saved.type !== 'nmap-gui-topology-restore' ||
-        saved.token !== {json.dumps(client_token)} || saved.scanId !== {scan_id if scan_id is not None else 'null'}) return;
+        saved.token !== {json.dumps(client_token)} || saved.scanId !== topologyScanId) return;
     const existing = new Set(network.body.data.nodes.getIds());
     const updates = Object.entries(saved.positions || {{}})
         .filter(([id, position]) => existing.has(id) && Number.isFinite(position.x) && Number.isFinite(position.y))
@@ -357,21 +462,14 @@ window.addEventListener('message', (event) => {{
     if (updates.length) network.body.data.nodes.update(updates);
     network.fit({{ animation: false }});
     setTopologyContentVisible(saved.showGraph === true);
-    const positioned = new Set([
-        ...{json.dumps(sorted(stored_position_nodes))},
-        ...updates.map(position => position.id),
-    ]);
-    if ([...existing].every(id => positioned.has(id))) {{
-        network.stopSimulation();
-        if ({json.dumps(bool(persist_reason))}) reportTopologyPositions('stabilized');
-    }} else {{
-        network.startSimulation();
-    }}
+    // Restored coordinates seed the simulation. This lets returning nodes
+    // reappear where they were last saved, then move naturally to avoid overlap.
+    network.startSimulation();
 }});
 window.parent.postMessage({{
     type: 'nmap-gui-topology-ready',
     token: {json.dumps(client_token)},
-    scanId: {scan_id if scan_id is not None else 'null'}
+    scanId: topologyScanId
 }}, '*');
 """
     graph_html = graph_html.replace(
