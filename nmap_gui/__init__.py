@@ -1,0 +1,2 @@
+"""Nmap GUI application package."""
+
