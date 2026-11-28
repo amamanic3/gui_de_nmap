@@ -107,6 +107,8 @@ def build_topology_html(
             return value.casefold()
 
     def host_label(host: HostRecord) -> str:
+        if host.ip and host.hostname and host.hostname != host.ip:
+            return f"{host.ip}\n{host.hostname}"
         return host.ip or host.hostname or "Unknown host"
 
     def is_authorized(ip: str = "", hostname: str = "", mac: str = "") -> bool:
@@ -163,7 +165,7 @@ def build_topology_html(
         if host.os_accuracy:
             os_details += f" ({host.os_accuracy}% match)"
         title = "\n".join(
-            part for part in (host.ip, host.hostname, host.state, f"{open_ports} open port(s)", os_details if host.os_name else "") if part
+            part for part in (host.ip, host.state, f"{open_ports} open port(s)", os_details if host.os_name else "") if part
         )
         logo_filename = _os_logo_filename(host.os_name)
         if logo_filename:
@@ -186,10 +188,11 @@ def build_topology_html(
         if scanned_host is not None:
             return add_host_node(scanned_host)
         node_id = f"hop:{normalize(ip)}"
-        title = "\n".join(part for part in (ip, hostname, f"TTL {ttl}" if ttl is not None else "", rtt) if part)
+        label = f"{ip}\n{hostname}" if hostname and hostname != ip else ip
+        title = "\n".join(part for part in (ip, f"TTL {ttl}" if ttl is not None else "", rtt) if part)
         add_node(
             node_id,
-            ip,
+            label,
             title,
             "#0e7490" if not dark else "#22a6b8",
             authorized=is_authorized(ip, hostname),
@@ -233,7 +236,7 @@ def build_topology_html(
 
     root_id = "localhost-root"
     root_color = "#c2410c"
-    add_node(root_id, "localhost", "localhost · 127.0.0.1", root_color, size=18)
+    add_node(root_id, "127.0.0.1\nlocalhost", "127.0.0.1", root_color, size=18)
     anonymous_by_ancestor: dict[tuple[str, int], str] = {}
     anonymous_by_descendant: dict[tuple[str, int], str] = {}
 
