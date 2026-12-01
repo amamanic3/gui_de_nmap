@@ -168,6 +168,8 @@ def build_topology_html(
             part for part in (host.ip, host.state, f"{open_ports} open port(s)", os_details if host.os_name else "") if part
         )
         logo_filename = _os_logo_filename(host.os_name)
+        if host.os_name and not logo_filename:
+            logo_filename = "generic_os.svg"
         if logo_filename:
             if _os_logo_data_uri(logo_filename):
                 os_logo_data[node_id] = logo_filename
@@ -368,6 +370,13 @@ const reportTopologyPositions = (reason) => window.parent.postMessage({{
 }}, '*');
 let selectedHostNodeId = null;
 let topologyVisible = false;
+const clearTopologyTooltip = () => {{
+    const tooltip = document.querySelector('.vis-tooltip');
+    if (!tooltip) return;
+    tooltip.textContent = '';
+    tooltip.style.opacity = '0';
+    tooltip.style.visibility = 'hidden';
+}};
 const osLogoImages = new Map();
 const osLogoSources = {json.dumps(embedded_os_logos)};
 for (const [nodeId, filename] of Object.entries({json.dumps(os_logo_data)})) {{
@@ -412,6 +421,12 @@ network.on('beforeDrawing', (ctx) => {{
 const setTopologyContentVisible = (visible) => {{
     topologyVisible = visible;
     const hidden = !visible;
+    const tooltip = document.querySelector('.vis-tooltip');
+    if (hidden) clearTopologyTooltip();
+    else if (tooltip) {{
+        tooltip.style.removeProperty('opacity');
+        tooltip.style.removeProperty('visibility');
+    }}
     network.body.data.nodes.update(network.body.data.nodes.getIds().map(id => ({{ id, hidden }})));
     network.body.data.edges.update(network.body.data.edges.getIds().map(id => ({{ id, hidden }})));
     network.redraw();
@@ -436,6 +451,7 @@ network.on('stabilized', () => reportTopologyPositions('stabilized'));
 network.on('doubleClick', (params) => {{
     const nodeId = params.nodes && params.nodes[0];
     if (typeof nodeId !== 'string' || !nodeId.startsWith('host:')) return;
+    clearTopologyTooltip();
     window.parent.postMessage({{
         type: 'nmap-gui-topology-host-selected',
         hostIp: nodeId.slice(5),

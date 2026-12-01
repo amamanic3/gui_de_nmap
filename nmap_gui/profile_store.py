@@ -9,6 +9,22 @@ from nmap_gui.schemas import ProfileData
 
 class ProfileStore:
     SCRIPT_PROFILES = {
+        "discovery: TCP SYN Ping": ProfileData(
+            arguments="-sn -PS",
+            description="Discover hosts using TCP SYN probes.",
+        ),
+        "discovery: UDP Ping": ProfileData(
+            arguments="-sn -PU",
+            description="Discover hosts using UDP probes.",
+        ),
+        "discovery: TCP ACK Ping": ProfileData(
+            arguments="-sn -PA",
+            description="Discover hosts using TCP ACK probes.",
+        ),
+        "discovery: SCTP INIT Ping": ProfileData(
+            arguments="-sn -PY",
+            description="Discover hosts using SCTP INIT probes.",
+        ),
         "HTTP Title and Headers": ProfileData(
             arguments="-sV --script http-title,http-headers",
             description="Detect HTTP services and retrieve page titles and response headers.",
@@ -21,14 +37,30 @@ class ProfileStore:
             arguments="-sV --script ssh-hostkey",
             description="Detect SSH services and retrieve their public host keys.",
         ),
+        "Vulnerability Scan": ProfileData(
+            arguments="-sV --script vuln",
+            description="Run Nmap's vulnerability detection scripts against discovered services.",
+        ),
     }
 
     def seed_script_profiles(self) -> None:
-        """Add the built-in metadata-focused NSE profiles once without replacing user profiles."""
+        """Add missing built-in profiles and group discovery profiles together."""
         marker_key = "builtin_script_profiles_seeded"
+        discovery_probes = ("-PS", "-PU", "-PA", "-PY", "-PE", "-PP", "-PM", "-PR")
         with session_scope() as session:
-            if session.get(AppSetting, marker_key) is not None:
-                return
+            # Keep discovery-only profiles grouped together in the profile list.
+            for profile in session.query(ScanProfile).all():
+                tokens = profile.arguments.split()
+                is_discovery = any(
+                    token in {"-sn", "-sP", "-sL"}
+                    or any(token == probe or token.startswith(probe) for probe in discovery_probes)
+                    for token in tokens
+                )
+                if is_discovery and not profile.name.casefold().startswith("discovery:"):
+                    renamed = f"discovery: {profile.name}"
+                    if session.get(ScanProfile, renamed) is None:
+                        profile.name = renamed
+
             for name, data in self.SCRIPT_PROFILES.items():
                 if session.get(ScanProfile, name) is None:
                     session.add(
@@ -38,7 +70,8 @@ class ProfileStore:
                             description=data.description,
                         )
                     )
-            session.add(AppSetting(key=marker_key, value="1"))
+            if session.get(AppSetting, marker_key) is None:
+                session.add(AppSetting(key=marker_key, value="1"))
 
     def all(self) -> dict[str, ProfileData]:
         with session_scope() as session:

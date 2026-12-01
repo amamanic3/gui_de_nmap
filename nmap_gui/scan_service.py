@@ -147,10 +147,9 @@ class ScanService:
             return_code = await asyncio.to_thread(process.wait)
             normal_output = self._read_normal_output(normal_output_path)
             if normal_output:
-                streamed_messages = "".join(live.output[1:])
+                # -oN contains the complete final report. stdout may repeat
+                # that report, so don't append it to the saved output.
                 live.output = [normal_output]
-                if streamed_messages.strip() and streamed_messages not in normal_output:
-                    live.output.append(streamed_messages)
             xml_text = self._read_xml(xml_path)
             if xml_text:
                 try:
